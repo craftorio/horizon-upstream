@@ -202,10 +202,28 @@ impl Game<'_> {
     fn existing_gui_entity(&self, handle: mod_api::EntityRef) -> Result<Mob, GuiEntityError> {
         let found = match self.native_entity_read_target(handle) {
             Some(Target::Mob(id)) => self.mobs.iter().find(|m| m.id == id && !m.removed),
-            Some(Target::Player) => self.player_model.as_ref(),
+            Some(Target::Player) => {
+                let model = self.player_model.as_ref();
+                return model
+                    .map(|m| self.own_player_copy(m))
+                    .ok_or(GuiEntityError::NoEntity);
+            }
             _ => None,
         };
         Ok(found.ok_or(GuiEntityError::NoEntity)?.clone())
+    }
+
+    /// A copy of this window's own player's `model` as the player is: it wears the player's
+    /// armour (`armor`, kept apart from the model) and has the player's entity id, not the
+    /// model's 0, so it draws as `draw_player_preview` draws it and the mods' layers are told
+    /// the player's id.
+    fn own_player_copy(&self, model: &Mob) -> Mob {
+        let mut copy = model.clone();
+        copy.id = u32::try_from(self.own_entity_id()).unwrap_or(copy.id);
+        for (slot, stack) in horizon_items::equipment::ARMOR.into_iter().zip(&self.armor) {
+            copy.extra.set_slot_stack(slot, stack.clone());
+        }
+        copy
     }
 
     /// A new entity of living type `kind` loaded from `data`, made for drawing only.
@@ -264,6 +282,12 @@ impl Game<'_> {
         let lookup = |name: &str| atlas.sprites.get(name).map(|r| [r.u0, r.v0, r.u1, r.v1]);
         // A screen's entity: custom entity model animations see is_in_gui = 1.
         let worn = self.mob_armor_layers(mob);
+        // A player's or mannequin's armour: AvatarRenderer's HumanoidArmorLayer, as in the world.
+        let armor = if horizon_client::mobs::render::avatar(mob) {
+            self.worn_armor_layers(mob)
+        } else {
+            Vec::new()
+        };
         horizon_client::mobs::cem_anim::in_gui(|| {
             if modded {
                 return;
@@ -276,7 +300,7 @@ impl Game<'_> {
                 FULL_BRIGHT,
                 self.res.mob_data(),
                 &worn,
-                &[],
+                &armor,
                 Default::default(),
                 added.is_some().then_some(&mut parts),
                 out,
@@ -458,6 +482,29 @@ mod tests {
             pitch: 0.0,
         };
         assert!(!GuiEntityView::new([0.0, 0.0, 50.0, 70.0], 30.0, 0.0, nan).is_drawable());
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn the_own_players_copy_wears_its_armour_and_has_its_entity_id() {
+        use horizon_client::{items::ItemStack, motion::PlayerMotion};
+        use horizon_items::equipment::{CHEST, HEAD};
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            let mut player = PlayerMotion::new(game.motion, Position::new(0.5, 64.0, 0.5)).unwrap();
+            player.entity_id = 42;
+            game.player = Some(player);
+            let kind = game.res.player_type().clone().unwrap();
+            let model = Mob::new(0, kind, Position::ZERO, 0.0);
+            game.armor[0] = Some(ItemStack::new("minecraft:diamond_helmet", 1));
+            let copy = game.own_player_copy(&model);
+            assert_eq!(copy.id, 42);
+            let worn = |m: &Mob, slot| m.extra.slot_stack(slot).map(|s| s.item.to_string());
+            assert_eq!(worn(&copy, HEAD).as_deref(), Some("minecraft:diamond_helmet"));
+            assert_eq!(worn(&copy, CHEST), None);
+            // A player's armour is drawn by the avatar's armour layers, as in the world.
+            assert!(!game.worn_armor_layers(&copy).is_empty(), "the helmet is drawn");
+            assert!(game.worn_armor_layers(&model).is_empty());
+        });
     }
 
     #[test]
