@@ -223,6 +223,10 @@ impl Game<'_> {
         for (slot, stack) in horizon_items::equipment::ARMOR.into_iter().zip(&self.armor) {
             copy.extra.set_slot_stack(slot, stack.clone());
         }
+        // The held stacks, as the world's held items read the own player's (`held_item_geometry`).
+        let (main, off) = (horizon_items::equipment::MAINHAND, horizon_items::equipment::OFFHAND);
+        copy.extra.set_slot_stack(main, self.stack_in(self.selected).cloned());
+        copy.extra.set_slot_stack(off, self.stack_in(super::shield::OFFHAND_SLOT).cloned());
         copy
     }
 
@@ -306,7 +310,26 @@ impl Game<'_> {
                 out,
             );
         });
+        self.avatar_layers_geometry(mob, partial, camera, out);
         self.mod_layer_geometry(mob, None, parts, added, partial, camera, FULL_BRIGHT, out);
+    }
+
+    /// The layers `AvatarRenderer` adds over a player's or mannequin's model besides its
+    /// armour: `WingsLayer`, `ParrotOnShoulderLayer`, `PlayerItemInHandLayer` and
+    /// `CustomHeadLayer` (a carved pumpkin, a skull or a player head), as the inventory
+    /// preview draws them (`draw_player_preview`): unlit, since the screen lights the seen
+    /// faces itself. A spectator draws none (`AvatarRenderer.shouldRenderLayers`).
+    fn avatar_layers_geometry(&self, mob: &Mob, partial: f32, camera: DVec3, out: &mut Vec<Vertex>) {
+        use horizon_client::mobs::render::{avatar, layers_shown};
+        if !avatar(mob) || !layers_shown(mob) {
+            return;
+        }
+        let chest = mob.extra.slot_id(horizon_items::equipment::CHEST);
+        self.player_elytra_geometry(mob, chest, camera, partial, FULL_BRIGHT, out);
+        self.shoulder_parrots_geometry(mob, camera, partial, FULL_BRIGHT, out);
+        let alpha = f64::from(partial);
+        self.held_item_geometry(mob, camera, alpha, FULL_BRIGHT, false, None, out);
+        self.head_item_geometry(mob, camera, alpha, FULL_BRIGHT, false, out);
     }
 }
 
@@ -501,9 +524,47 @@ mod tests {
             let worn = |m: &Mob, slot| m.extra.slot_stack(slot).map(|s| s.item.to_string());
             assert_eq!(worn(&copy, HEAD).as_deref(), Some("minecraft:diamond_helmet"));
             assert_eq!(worn(&copy, CHEST), None);
+            // The held stacks too, for the held items.
+            game.selected = 0;
+            game.inventory.resize(game.inventory.len().max(1), None);
+            game.inventory[0] = Some(ItemStack::new("minecraft:diamond_sword", 1));
+            let copy = game.own_player_copy(&model);
+            let main = horizon_items::equipment::MAINHAND;
+            assert_eq!(worn(&copy, main).as_deref(), Some("minecraft:diamond_sword"));
             // A player's armour is drawn by the avatar's armour layers, as in the world.
             assert!(!game.worn_armor_layers(&copy).is_empty(), "the helmet is drawn");
             assert!(game.worn_armor_layers(&model).is_empty());
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_screens_player_draws_its_head_item_wings_and_held_item() {
+        use horizon_client::items::ItemStack;
+        use horizon_items::equipment::{CHEST, HEAD, MAINHAND};
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            let kind = game.res.player_type().clone().unwrap();
+            let mut player = Mob::new(7, kind, Position::ZERO, 0.0);
+            let drawn = |m: &Mob| {
+                let mut out = Vec::new();
+                game.gui_entity_geometry(m, &mut out);
+                out.len()
+            };
+            let mut count = drawn(&player);
+            // CustomHeadLayer, WingsLayer and PlayerItemInHandLayer, as the inventory preview.
+            for (slot, item) in [
+                (HEAD, "minecraft:carved_pumpkin"),
+                (CHEST, "minecraft:elytra"),
+                (MAINHAND, "minecraft:diamond_sword"),
+            ] {
+                player.extra.set_slot_stack(slot, Some(ItemStack::new(item, 1)));
+                let now = drawn(&player);
+                assert!(now > count, "{item} is drawn");
+                count = now;
+            }
+            // A spectator draws no layers, only its head.
+            player.extra.spectator = true;
+            assert!(drawn(&player) < count);
         });
     }
 
